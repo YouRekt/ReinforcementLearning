@@ -37,12 +37,13 @@ for seed in $SEEDS; do
   done
 done
 export WORKERS="${WORKERS:-7}"
+export DEVICE="${DEVICE:-cpu}"
 printf '%s\n' "${jobs[@]}" | xargs -P "${PAR:-2}" -I{} bash -c '
   run="${1%%|*}"; args="${1#*|}"
   mkdir -p runs/$run
   echo "$(date +%H:%M) start $run"
-  uv run python scripts/train_mappo.py --run $run --train adv good --workers "${WORKERS:-7}" --eval-every 50 $args \
-    > runs/$run/train.log 2>&1
+  uv run python scripts/train_mappo.py --run $run --train adv good --workers "${WORKERS:-7}" --device "${DEVICE:-cpu}" --resume --eval-every 50 $args \
+    >> runs/$run/train.log 2>&1
   rc=$?
   echo "$(date +%H:%M) done  $run (exit $rc)"
 ' _ {}

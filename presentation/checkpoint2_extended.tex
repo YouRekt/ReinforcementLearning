@@ -1,0 +1,200 @@
+% Propozycja rozszerzonej i skondensowanej prezentacji na Checkpoint 2 (7-8 min z demo).
+% Oryginalny plik kolegi (checkpoint2.tex) pozostaje nietknięty do porównania.
+% Kompilacja: cd presentation && tectonic checkpoint2_extended.tex
+\documentclass[aspectratio=169,10pt]{beamer}
+\usetheme[progressbar=frametitle,numbering=fraction]{metropolis}
+\usepackage[polish]{babel}
+\usepackage[sfdefault,lining]{FiraSans}
+\usepackage{FiraMono}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\graphicspath{{figures/}}
+
+\title{MPE2: Simple World Comm}
+\subtitle{Agenci MAPPO: trening, diagnostyka, komunikacja i wyniki}
+\author{Jerzy Czarnecki, Mateusz Małachowski}
+\institute{Uczenie ze wzmocnieniem}
+\date{}
+
+\newcommand{\code}[1]{\texttt{#1}}
+
+\begin{document}
+
+\maketitle
+
+% ---------------------------------------------------------------------------
+\begin{frame}{1. Przypomnienie zadania (MPE2: \code{simple\_world\_comm\_v3})}
+  \begin{columns}[T]
+    \begin{column}{0.33\textwidth}
+      \centering
+      \includegraphics[width=\linewidth]{map_seed0.png}
+    \end{column}
+    \begin{column}{0.64\textwidth}
+      \small
+      \begin{itemize}
+        \item \textbf{4 drapieżników} (w tym \alert{lider} nadający 1 z 4 komunikatów) kontra \textbf{2 szybsze ofiary} ($v_{\max}: 1{,}3$ vs $1{,}0$)
+        \item \textbf{Częściowa obserwowalność}: 2 lasy ukrywają agentów przed zwykłymi drapieżnikami, ale \alert{lider widzi wszystkich zawsze}
+        \item \textbf{Nagrody}: drapieżnicy wspólna ($+5$ za złapanie, $-0{,}1\,d$); ofiary indywidualna ($-5$ za złapanie, $+2$ za jedzenie, kara poza areną)
+        \item \textbf{Cel etapu}: autorskie MAPPO w trybie self-play pokonujące polityki heurystyczne po obu stronach
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{2. Algorytm MAPPO, hiperparametry i metodologia oceny}
+  \footnotesize
+  \begin{columns}[T]
+    \begin{column}{0.51\textwidth}
+      \textbf{Architektura (autorska implementacja)}
+      \begin{itemize}
+        \item \textbf{Aktorzy}: osobny MLP z \code{LayerNorm} na rolę (\code{lider}, \code{drapieżnik}, \code{ofiara}) + one-hot indeks agenta; widzą wyłącznie własną obserwację
+        \item \textbf{Krytyk}: jeden na drużynę, ze standaryzacją celów (\code{ValueNorm}) i stratą Hubera ($\delta=10$):
+          \begin{itemize}\scriptsize
+            \item \alert{MAPPO}: stan globalny (192 liczby) + postęp $t/T$
+            \item \alert{IPPO}: wyłącznie lokalna obserwacja agenta
+          \end{itemize}
+      \end{itemize}
+      \textbf{Istotne parametry treningu}
+      \begin{itemize}
+        \item \code{lr = 7e-4} (Adam), \code{clip} $\epsilon = 0{,}2$, \code{epochs = 10}
+        \item GAE ($\gamma=0{,}99$, $\lambda=0{,}95$), entropia $c_H = 0{,}01$, grad clip $10$
+        \item 128 równoległych środowisk $\times$ 25 kroków = 3200 kroków/iter.
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.46\textwidth}
+      \textbf{Przeciwnicy referencyjni i ewaluacja}
+      \begin{itemize}
+        \item \textbf{Heurystyczni drapieżnicy}: gonią najbliższą widoczną ofiarę (brak komunikacji, stały symbol $0$)
+        \item \textbf{Heurystyczne ofiary}: idą do jedzenia, uciekają gdy drapieżnik $<0{,}5$, zawracają przy granicy
+        \item \textbf{Ocena}: 1000 epizodów na planszach spoza treningu; konfiguracje z \textbf{3 niezależnymi seedami} ($\mu \pm \sigma$)
+        \item \textbf{Monitorowane metryki}: nagrody, \% złapanych epizodów, liczba złapań, czas w lesie / na jedzeniu / poza areną, entropia polityk i komunikatów, straty aktora i krytyka
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{3. Porównanie architektur i MAPPO vs IPPO (20 mln kroków, 3 seedy)}
+  \centering
+  \includegraphics[height=0.44\textheight]{compare.pdf}\\[-2pt]
+  \scriptsize
+  \input{generated/compare_table.tex}\\[2pt]
+  \raggedright\scriptsize
+  \textbf{Wnioski}: (1) globalny krytyk \alert{MAPPO 2$\times$128} pomaga ofiarom względem IPPO ($79\%$ vs $84\%$ złapań);
+  (2) większe sieci ($2\times256$, $3\times256$) uczą się wolniej i po 20 mln kroków wypadają słabiej.
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{4. Najlepszy model: MAPPO 2$\times$128 (100 mln kroków, 3 seedy)}
+  \centering
+  \includegraphics[height=0.41\textheight]{long.pdf}\\[-2pt]
+  \scriptsize
+  \input{generated/agent_table.tex}\\[2pt]
+  \raggedright\scriptsize
+  \textbf{Obie drużyny pokonują heurystykę}: drapieżnicy $25{,}8$ vs $18{,}1$ nagrody ($96\%$ vs $91\%$ złapań);
+  ofiary złapane w $76\%$ epizodów zamiast $91\%$ i niemal nie wypadają poza arenę ($1\%$).
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{5. Diagnostyka procesu uczenia (straty, eksploracja, nagrody)}
+  \centering
+  \includegraphics[height=0.80\textheight]{diagnostics.pdf}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{6. Próby polepszenia ofiar i napotkane problemy}
+  \begin{columns}[T]
+    \begin{column}{0.53\textwidth}
+      \centering
+      \includegraphics[width=\linewidth]{prey_variants.pdf}
+    \end{column}
+    \begin{column}{0.45\textwidth}
+      \scriptsize
+      \textbf{Testowane modyfikacje pod ofiary:}
+      \begin{itemize}\tiny
+        \setlength{\itemsep}{1pt}
+        \item \textbf{Shaping jedzenia} $c(d - \gamma d')$: lekki wzrost jedzenia ($2\%$), mały wpływ w self-play
+        \item \textbf{Wyższa entropia} ($c_H = 0{,}03$): wolniejsza zbieżność ($96\%$ złapań)
+        \item \textbf{Mieszany przeciwnik} ($50\%$ vs heur.): \alert{duży skok jakości ofiar} ($77\%$ złapań, nagr. $-7{,}1$ po 2,2 mln kroków!), kosztem drapieżników (trenują w $50\%$ iter.)
+      \end{itemize}
+      \textbf{Dlaczego ofiary nasycają się ok. 40 mln kroków?}
+      \begin{itemize}\tiny
+        \setlength{\itemsep}{1pt}
+        \item asymetria 4 vs 2 na małej arenie $[-1, 1]^2$
+        \item brak pamięci (MLP): w lesie ofiara też traci widok drapieżników
+      \end{itemize}
+    \end{column}
+  \end{columns}
+  \vspace{1pt}
+  \centering\tiny
+  \input{generated/prey_table.tex}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{7. Komunikaty lidera: test ablacyjny i znaczenie symboli}
+  \centering
+  \includegraphics[height=0.45\textheight]{comm_meaning.pdf}\\[2pt]
+  \scriptsize
+  \input{generated/comm_table.tex}\\[2pt]
+  \raggedright\scriptsize
+  Test przyczynowy (ruch lidera bez zmian, podmieniamy tylko kanał \code{obs[-4:]} u zwykłych drapieżników):
+  mimo zróżnicowanych reakcji odbiorców na symbole $0..3$, wyciszenie kanału prawie nie zmienia liczby złapań
+  --- lider sam goni ofiary w lesie, a dyskretny kanał bez gradientu między agentami utrudnia uzgodnienie protokołu.
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{8. Komunikaty w pojedynczym biegu oraz Demo na żywo}
+  \centering
+  \includegraphics[height=0.55\textheight]{comm_episode.pdf}\\[2pt]
+  \raggedright\scriptsize
+  \textbf{Demo na żywo (\code{scripts/live\_demo.py}) — analiza wyuczonych strategii:}
+  \begin{itemize}\scriptsize
+    \setlength{\itemsep}{1pt}
+    \item \textbf{Najlepsza konfiguracja}: MAPPO $2\times128$ (najlepszy kompromis szybkości uczenia i jakości obu drużyn)
+    \item \textbf{Strategia z perspektywy człowieka}: drapieżnicy rozdzielają się i osaczają ofiary przy ścianach; ofiary racjonalnie unikają krawędzi i ryzykownego jedzenia, ale bez pamięci słabo wykorzystują lasy ($21\%$ kroków)
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{9. Wpływ ustawień środowiska i długości epizodu}
+  \scriptsize
+  \centering
+  \textbf{Trening w zmienionym środowisku (20 mln kroków):}\\[2pt]
+  \input{generated/env_table.tex}\\[6pt]
+  \textbf{Uogólnienie agentów z 25 kroków na dłuższe epizody (bez dotrenowywania):}\\[2pt]
+  \input{generated/length_table.tex}\\[5pt]
+  \raggedright\footnotesize
+  \begin{itemize}
+    \item \textbf{Więcej lasów utrudnia pościg}: przewaga drapieżników MAPPO nad heurystyką maleje z $1{,}34\times$ (0 lasów) do $1{,}06\times$ (4 lasy) przez częściową obserwowalność
+    \item \textbf{Dobre uogólnienie czasowe}: polityki z $T=25$ utrzymują stałą przewagę na $T=50$ i $T=100$
+  \end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+\begin{frame}{10. Podsumowanie i plan dalszych badań}
+  \small
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{Najważniejsze wnioski z etapu 2}
+      \begin{itemize}\footnotesize
+        \item Autorskie MAPPO wyraźnie pokonuje heurystyki dla obu drużyn (powtarzalnie na 3 seedach)
+        \item Centralny krytyk pomaga szczególnie ofiarom względem IPPO
+        \item Mała sieć $2\times128$ z normalizacją wejść i wartości jest stabilniejsza niż większe architektury
+        \item Częściowa obserwowalność (lasy) oraz asymetria 4 vs 2 są głównym ograniczeniem dalszej poprawy ofiar
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \textbf{Plan dalszych badań (kolejny etap)}
+      \begin{itemize}\footnotesize
+        \item \textbf{Pamięć w politykach (GRU / RNN)}: pamiętanie ostatniej pozycji ofiary/drapieżnika po wejściu do lasu
+        \item \textbf{Pogłębione badanie komunikacji}: wymuszenie komunikacji (np. lider nieruchomy / wolniejszy lub więcej lasów), badanie rozmiaru kanału (\code{dim\_c})
+        \item \textbf{Stabilizacja self-play dla ofiar}: losowanie przeciwników z historii checkpointów (Fictitious Self-Play) zamiast tylko bieżącej polityki
+        \item \textbf{Skalowanie i odniesienie zewnętrzne}: wariant 6 vs 4 agentów oraz porównanie z IPPO ze Stable-Baselines3
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\end{document}

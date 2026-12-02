@@ -39,6 +39,8 @@ def main():
     p.add_argument("--hidden", type=int, default=128, help="width of hidden layers")
     p.add_argument("--layers", type=int, default=2, help="number of hidden layers")
     p.add_argument("--critic", default="central", choices=["central", "local"], help="central = MAPPO, local = IPPO")
+    p.add_argument("--device", default="cpu", choices=["cpu", "cuda", "auto"], help="torch device (default cpu)")
+    p.add_argument("--resume", action="store_true", help="resume from latest ckpt_*.pt if present")
     p.add_argument("--num-forests", type=int, default=None, help="environment setting (default 2)")
     p.add_argument("--max-cycles", type=int, default=None, help="episode length (default 25)")
     args = p.parse_args()
@@ -47,7 +49,7 @@ def main():
     cfg = Config(total_steps=int(args.steps), n_envs=args.envs, n_workers=args.workers,
                  train_teams=tuple(args.train), opponent=args.opponent, seed=args.seed, lr=args.lr,
                  entropy_coef=args.entropy, entropy_good=args.entropy_good, food_shaping=args.food_shaping, prey_vs_heuristic=args.prey_vs_heuristic, epochs=args.epochs, eval_every=args.eval_every,
-                 hidden=args.hidden, layers=args.layers, critic=args.critic,
+                 hidden=args.hidden, layers=args.layers, critic=args.critic, device=args.device, resume=args.resume,
                  env_kwargs=env_kwargs)
     out = ROOT / "runs" / args.run
     out.mkdir(parents=True, exist_ok=True)

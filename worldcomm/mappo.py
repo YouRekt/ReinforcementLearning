@@ -57,6 +57,8 @@ class Config:
     hidden: int = 128
     layers: int = 2                   # hidden layers in every actor and critic
     critic: str = "central"           # central (MAPPO: global state) | local (IPPO: own observation)
+    device: str = "cpu"               # cpu | cuda | auto
+    resume: bool = False              # resume from latest ckpt_*.pt in out_dir if present
     eval_every: int = 25              # iterations
     eval_episodes: int = 512
     seed: int = 0
@@ -103,16 +105,17 @@ class ValueNorm:
 class Agents:
     """Role layout + networks; also used to act from checkpoints."""
 
-    def __init__(self, agents, obs_dims, act_dims, state_dim, hidden, roles=ROLES, n_layers=2):
+    def __init__(self, agents, obs_dims, act_dims, state_dim, hidden, roles=ROLES, n_layers=2, device="cpu"):
         self.agents = list(agents)
         self.members = {r: [a for a in agents if role_of(a) == r] for r in ROLES}
         self.roles = [r for r in roles if self.members[r]]
         self.obs_dims, self.act_dims, self.state_dim, self.hidden = obs_dims, act_dims, state_dim, hidden
         self.n_layers = n_layers
+        self.device = torch.device(device)
         self.actors = nn.ModuleDict({
             r: mlp(obs_dims[self.members[r][0]] + self.n_id(r), act_dims[self.members[r][0]], hidden, 0.01, n_layers)
             for r in self.roles
-        })
+        }).to(self.device)
 
     def n_id(self, role) -> int:
         return len(self.members[role]) if len(self.members[role]) > 1 else 0
@@ -123,14 +126,14 @@ class Agents:
         if self.n_id(role):
             ids = np.broadcast_to(np.eye(self.n_id(role), dtype=np.float32), (x.shape[0],) + (self.n_id(role),) * 2)
             x = np.concatenate([x, ids], axis=-1)
-        return torch.as_tensor(x, dtype=torch.float32)
+        return torch.as_tensor(x, dtype=torch.float32, device=self.device)
 
     @torch.no_grad()
     def act(self, role, obs: dict, deterministic=False):
         logits = self.actors[role](self.actor_input(role, obs))
         dist = Categorical(logits=logits)
         a = logits.argmax(-1) if deterministic else dist.sample()
-        return a.numpy(), dist.log_prob(a).numpy()
+        return a.cpu().numpy(), dist.log_prob(a).cpu().numpy()
 
     def state_dict(self):
         return {"actors": self.actors.state_dict(), "agents": self.agents, "obs_dims": self.obs_dims,
@@ -199,12 +202,17 @@ class MAPPO:
         torch.manual_seed(cfg.seed)
         np.random.seed(cfg.seed)
         torch.set_num_threads(4)
+        dev = ("cuda" if torch.cuda.is_available() else "cpu") if cfg.device == "auto" else cfg.device
+        self.device = torch.device(dev)
+        if self.device.type == "cuda":
+            torch.cuda.manual_seed_all(cfg.seed)
 
         self.venv = VecWorldComm(cfg.n_envs, cfg.n_workers, cfg.env_kwargs)
         v = self.venv
         self.T = v.max_cycles
         trained_roles = [r for r in ROLES if TEAM_OF_ROLE[r] in cfg.train_teams]
-        self.ag = Agents(v.agents, v.obs_dims, v.act_dims, v.state_dim, cfg.hidden, trained_roles, cfg.layers)
+        self.ag = Agents(v.agents, v.obs_dims, v.act_dims, v.state_dim, cfg.hidden, trained_roles, cfg.layers,
+                         self.device)
         self.teams = {t: [a for a in v.agents if TEAM_OF_ROLE[role_of(a)] == t] for t in ("adv", "good")}
         assert cfg.critic in ("central", "local"), cfg.critic
         if cfg.critic == "local":  # one critic per team, members' observations must have the same size
@@ -214,7 +222,7 @@ class MAPPO:
                    for t in cfg.train_teams}
         self.critics = nn.ModuleDict({
             t: mlp(crit_in[t] + 1 + len(self.teams[t]), 1, cfg.hidden, 1.0, cfg.layers) for t in cfg.train_teams
-        })
+        }).to(self.device)
         self.vnorm = {t: ValueNorm() for t in cfg.train_teams}
         params = list(self.ag.actors.parameters()) + list(self.critics.parameters())
         self.opt = torch.optim.Adam(params, lr=cfg.lr, eps=1e-5)
@@ -226,6 +234,23 @@ class MAPPO:
         self.iteration, self.env_steps, self.episode_seed = 0, 0, cfg.seed * 10_000_000
         self.mix_rng = np.random.default_rng(cfg.seed + 777)
         self.heur_adv = FixedTeam("heuristic", self.teams["adv"], v.act_dims, cfg.env_kwargs, cfg.seed + 1)
+        if cfg.resume:
+            self._resume_latest()
+
+    def _resume_latest(self):
+        cks = sorted(self.out.glob("ckpt_*.pt"), key=lambda p: int(p.stem.split("_")[1]))
+        if not cks:
+            return
+        ck = torch.load(cks[-1], map_location=self.device, weights_only=False)
+        self.ag.actors.load_state_dict(ck["actors"])
+        self.critics.load_state_dict(ck["critics"])
+        for t, d in ck.get("vnorm", {}).items():
+            if t in self.vnorm:
+                self.vnorm[t].__dict__.update(d)
+        self.env_steps = int(ck["env_steps"])
+        self.iteration = self.env_steps // (self.cfg.n_envs * self.T)
+        self.episode_seed = self.cfg.seed * 10_000_000 + self.iteration * self.cfg.n_envs
+        print(f"resumed from {cks[-1].name} (it {self.iteration}, steps {self.env_steps / 1e6:.2f}M)", flush=True)
 
     # ---------------------------------------------------------------- rollout
     def critic_input(self, team, states, obs, t):
@@ -239,11 +264,11 @@ class MAPPO:
             x = np.stack([obs[a] for a in self.teams[team]], axis=1)
         prog = np.full((n, m, 1), t / self.T, dtype=np.float32)
         ids = np.broadcast_to(np.eye(m, dtype=np.float32), (n, m, m))
-        return torch.as_tensor(np.concatenate([x, prog, ids], axis=-1), dtype=torch.float32)
+        return torch.as_tensor(np.concatenate([x, prog, ids], axis=-1), dtype=torch.float32, device=self.device)
 
     @torch.no_grad()
     def values(self, team, states, obs, t):
-        v = self.critics[team](self.critic_input(team, states, obs, t)).squeeze(-1).numpy()
+        v = self.critics[team](self.critic_input(team, states, obs, t)).squeeze(-1).cpu().numpy()
         return self.vnorm[team].denormalize(v)
 
     def collect(self, opponent=None, deterministic=False, learn=None):
@@ -335,21 +360,25 @@ class MAPPO:
             lps = np.stack(buf["logp"])[:, :, [self.idx[a] for a in members]]
             adv = data[team][0][:, :, pos]
             adv = (adv - adv.mean()) / (adv.std() + 1e-8)
-            actor_batches[r] = (x.reshape(-1, x.shape[-1]), torch.as_tensor(acts.reshape(-1)),
-                                torch.as_tensor(lps.reshape(-1)), torch.as_tensor(adv.reshape(-1), dtype=torch.float32))
+            actor_batches[r] = (x.reshape(-1, x.shape[-1]),
+                                torch.as_tensor(acts.reshape(-1), device=self.device),
+                                torch.as_tensor(lps.reshape(-1), device=self.device),
+                                torch.as_tensor(adv.reshape(-1), dtype=torch.float32, device=self.device))
         critic_batches = {}
         for team in teams:
             x = torch.cat([self.critic_input(team, s, o, t)
                            for t, (s, o) in enumerate(zip(buf["states"], buf["obs"]))])
             ret = self.vnorm[team].normalize(data[team][1]).reshape(-1)
-            critic_batches[team] = (x.reshape(-1, x.shape[-1]), torch.as_tensor(ret, dtype=torch.float32),
-                                    torch.as_tensor(old_norm[team], dtype=torch.float32))
+            critic_batches[team] = (x.reshape(-1, x.shape[-1]),
+                                    torch.as_tensor(ret, dtype=torch.float32, device=self.device),
+                                    torch.as_tensor(old_norm[team], dtype=torch.float32, device=self.device))
 
         logs = {}
         for _ in range(cfg.epochs):
-            perms = {k: torch.randperm(b[0].shape[0]) for k, b in {**actor_batches, **critic_batches}.items()}
+            perms = {k: torch.randperm(b[0].shape[0], device=self.device)
+                     for k, b in {**actor_batches, **critic_batches}.items()}
             for mb in range(cfg.minibatches):
-                loss = torch.zeros(())
+                loss = torch.zeros((), device=self.device)
                 for r, (x, a, lp_old, adv) in actor_batches.items():
                     ix = perms[r].chunk(cfg.minibatches)[mb]
                     dist = Categorical(logits=self.ag.actors[r](x[ix]))
@@ -409,7 +438,19 @@ class MAPPO:
     def train(self):
         cfg = self.cfg
         log_path = self.out / "progress.csv"
-        writer, f = None, log_path.open("w", newline="")
+        prior = []
+        if self.iteration > 0 and log_path.exists():
+            clean = log_path.read_text(errors="ignore").replace("\x00", "").splitlines()
+            prior = [r for r in csv.DictReader(clean)
+                     if r.get("env_steps") and str(r["env_steps"]).strip().isdigit()
+                     and int(r["env_steps"]) <= self.env_steps]
+        f = log_path.open("w", newline="")
+        writer = None
+        if prior:
+            writer = csv.DictWriter(f, fieldnames=list(prior[0].keys()))
+            writer.writeheader()
+            writer.writerows(prior)
+            f.flush()
         t0 = time.time()
         while self.env_steps < cfg.total_steps:
             vs_heur = len(self.critics) == 2 and self.mix_rng.random() < cfg.prey_vs_heuristic
